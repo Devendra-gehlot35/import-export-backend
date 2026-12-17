@@ -1009,6 +1009,26 @@ var updateProductSchema = z5.object({
   imageUrl: z5.string().nullable().optional(),
   salesChannels: z5.union([z5.array(z5.string()), z5.array(z5.any())]).optional()
 });
+var bulkProductItemSchema = z5.object({
+  name: z5.string().min(2, "Product name must be at least 2 characters").trim(),
+  sku: z5.string().min(2, "Product SKU must be at least 2 characters").toUpperCase().trim(),
+  categoryId: z5.number().int().positive().optional().nullable(),
+  categoryCode: z5.string().optional().nullable(),
+  categoryName: z5.string().optional().nullable(),
+  uom: z5.string().optional().default("PCS"),
+  costPrice: z5.number().min(0, "Cost price cannot be negative").default(0),
+  sellingPrice: z5.number().min(0, "Selling price cannot be negative").default(0),
+  stock: z5.number().int().min(0).default(0),
+  reorderLevel: z5.number().int().min(0).default(10),
+  taxRate: z5.number().min(0).max(100).default(8.25),
+  status: z5.enum(["ACTIVE", "INACTIVE"]).optional().default("ACTIVE"),
+  imageUrl: z5.string().nullable().optional(),
+  salesChannels: z5.union([z5.array(z5.string()), z5.array(z5.any())]).optional().default([])
+});
+var bulkCreateProductsSchema = z5.object({
+  warehouseId: z5.number().int().positive().optional(),
+  products: z5.array(bulkProductItemSchema).min(1, "At least one product row is required").max(500, "Maximum 500 products can be uploaded per batch")
+});
 
 // src/services/product.service.ts
 var getAllProducts = async (filters, pagination) => {
@@ -1198,6 +1218,109 @@ var deleteProduct = async (id) => {
   });
   return { id };
 };
+var bulkCreateProducts = async (data) => {
+  let warehouse = data.warehouseId ? await prisma.warehouse.findUnique({ where: { id: data.warehouseId } }) : null;
+  if (!warehouse) {
+    warehouse = await prisma.warehouse.findFirst({ orderBy: { id: "asc" } });
+  }
+  const warehouseId = warehouse?.id || 0;
+  const warehouseName = warehouse?.name || "No Warehouse";
+  const [categories, existingProducts] = await Promise.all([
+    prisma.category.findMany({ select: { id: true, name: true, code: true } }),
+    prisma.product.findMany({ select: { sku: true } })
+  ]);
+  const knownSkus = new Set(existingProducts.map((p) => p.sku.toUpperCase()));
+  const resolveCategoryId = (catId, catCodeOrName) => {
+    if (catId && categories.some((c) => c.id === catId)) {
+      return catId;
+    }
+    if (catCodeOrName && catCodeOrName.trim()) {
+      const target = catCodeOrName.trim().toLowerCase();
+      const matchByCode = categories.find(
+        (c) => c.code.toLowerCase() === target
+      );
+      if (matchByCode) return matchByCode.id;
+      const matchByName = categories.find(
+        (c) => c.name.toLowerCase() === target
+      );
+      if (matchByName) return matchByName.id;
+    }
+    return null;
+  };
+  const createdProducts = [];
+  const errors = [];
+  for (let i = 0; i < data.products.length; i++) {
+    const item = data.products[i];
+    const rowNumber = i + 2;
+    const normalizedSku = item.sku.trim().toUpperCase();
+    if (knownSkus.has(normalizedSku)) {
+      errors.push({
+        row: rowNumber,
+        sku: normalizedSku,
+        name: item.name,
+        reason: `Duplicate SKU '${normalizedSku}' already exists in catalog or earlier in this file.`
+      });
+      continue;
+    }
+    const resolvedCategoryId = resolveCategoryId(
+      item.categoryId,
+      item.categoryCode || item.categoryName
+    );
+    const initialStock = Math.max(0, Math.floor(Number(item.stock) || 0));
+    try {
+      const created = await prisma.product.create({
+        data: {
+          name: item.name.trim(),
+          sku: normalizedSku,
+          categoryId: resolvedCategoryId,
+          uom: (item.uom || "PCS").trim().toUpperCase(),
+          costPrice: Number(item.costPrice) || 0,
+          sellingPrice: Number(item.sellingPrice) || 0,
+          stock: initialStock,
+          reorderLevel: Math.max(0, Math.floor(Number(item.reorderLevel ?? 10))),
+          taxRate: Number(item.taxRate ?? 8.25),
+          status: item.status === "INACTIVE" ? "INACTIVE" : "ACTIVE",
+          imageUrl: item.imageUrl || null,
+          salesChannels: Array.isArray(item.salesChannels) ? item.salesChannels : []
+        },
+        include: { category: true }
+      });
+      knownSkus.add(normalizedSku);
+      createdProducts.push(created);
+      if (initialStock > 0) {
+        await prisma.stockLedger.create({
+          data: {
+            productId: created.id,
+            sku: created.sku,
+            productName: created.name,
+            warehouseId,
+            warehouseName,
+            movementType: "INVENTORY_ADJUSTMENT",
+            referenceDocument: "BULK-UPLOAD",
+            quantityChange: initialStock,
+            previousBalance: 0,
+            newBalance: initialStock,
+            notes: "Opening stock imported via Bulk Excel Upload"
+          }
+        });
+      }
+    } catch (err) {
+      errors.push({
+        row: rowNumber,
+        sku: normalizedSku,
+        name: item.name,
+        reason: err?.message || "Failed to insert product"
+      });
+    }
+  }
+  return {
+    createdCount: createdProducts.length,
+    skippedCount: errors.length,
+    warehouseName,
+    createdProducts,
+    errors
+  };
+};
 
 // src/controllers/product.controller.ts
 var parseMultipartFields = (body) => {
@@ -1312,6 +1435,19 @@ var editProduct = async (req, res, next) => {
     next(error);
   }
 };
+var bulkAddProducts = async (req, res, next) => {
+  try {
+    const validatedData = bulkCreateProductsSchema.parse(req.body);
+    const result = await bulkCreateProducts(validatedData);
+    res.status(201).json({
+      success: true,
+      message: `${result.createdCount} product(s) imported successfully${result.skippedCount > 0 ? `, ${result.skippedCount} skipped` : ""}.`,
+      data: result
+    });
+  } catch (error) {
+    next(error);
+  }
+};
 var removeProduct = async (req, res, next) => {
   try {
     const id = Number(req.params.id);
@@ -1330,6 +1466,7 @@ var removeProduct = async (req, res, next) => {
 var router5 = Router5();
 router5.get("/", getProducts);
 router5.get("/:id", getProduct);
+router5.post("/bulk", authenticate, bulkAddProducts);
 router5.post("/", authenticate, uploadProductImageMiddleware, addProduct);
 router5.put("/:id", authenticate, uploadProductImageMiddleware, editProduct);
 router5.delete("/:id", authenticate, removeProduct);
@@ -1818,7 +1955,7 @@ import { Router as Router8 } from "express";
 import { z as z8 } from "zod";
 var purchaseItemSchema = z8.object({
   id: z8.union([z8.number(), z8.string()]).optional(),
-  productId: z8.number().int().positive("Valid product ID required"),
+  productId: z8.number().int().positive("Valid product ID required").optional(),
   sku: z8.string().optional(),
   productName: z8.string().optional(),
   quantity: z8.number().min(1, "Quantity must be at least 1"),
@@ -1827,6 +1964,8 @@ var purchaseItemSchema = z8.object({
   taxRate: z8.number().min(0).default(8.25).optional(),
   lineTotal: z8.number().min(0).optional(),
   receivedQuantity: z8.number().min(0).default(0).optional()
+}).refine((item) => Boolean(item.productId || item.sku && item.sku.trim().length > 0), {
+  message: "Either productId or sku is required for each purchase item"
 });
 var createPurchaseSchema = z8.object({
   purchaseNumber: z8.string().optional(),
@@ -2033,51 +2172,72 @@ var createPurchase = async (data) => {
     const supplier = await prisma.supplier.findUnique({
       where: { id: data.supplierId }
     });
-    supplierName = supplier?.companyName || "Vendor";
+    supplierName = supplier?.companyName || "No Supplier";
   }
   let warehouseName = data.warehouseName;
   if (!warehouseName) {
     const warehouse = await prisma.warehouse.findUnique({
       where: { id: data.warehouseId }
     });
-    warehouseName = warehouse?.name || "Main Warehouse";
+    warehouseName = warehouse?.name || "No Warehouse";
   }
   const resolvedItems = await Promise.all(
     data.items.map(async (item, index) => {
-      let sku = item.sku;
+      let productId = item.productId ? Number(item.productId) : void 0;
+      let sku = item.sku?.trim().toUpperCase();
       let productName = item.productName;
       let unitCost = item.unitCost;
-      if (!sku || !productName || unitCost === void 0) {
-        const prod = await prisma.product.findUnique({
-          where: { id: Number(item.productId) }
-        });
-        if (prod) {
-          sku = sku || prod.sku;
-          productName = productName || prod.name;
-          unitCost = unitCost !== void 0 ? unitCost : prod.costPrice;
-        }
+      let taxRate = item.taxRate;
+      let prod = null;
+      if (productId) {
+        prod = await prisma.product.findUnique({ where: { id: productId } });
+      } else if (sku) {
+        prod = await prisma.product.findUnique({ where: { sku } });
+      }
+      if (!prod && !productId) {
+        const error = new Error(
+          `Product with SKU '${sku}' does not exist in catalog.`
+        );
+        error.statusCode = 400;
+        throw error;
+      }
+      if (prod) {
+        productId = prod.id;
+        sku = sku || prod.sku;
+        productName = productName || prod.name;
+        unitCost = unitCost !== void 0 ? unitCost : prod.costPrice;
+        taxRate = taxRate !== void 0 ? taxRate : prod.taxRate;
       }
       const cost = Number(unitCost) || 0;
       const discount2 = Number(item.discount) || 0;
       const quantity = Number(item.quantity) || 1;
-      const lineTotal = item.lineTotal !== void 0 ? Number(item.lineTotal) : Math.max(0, quantity * cost - discount2);
+      const finalTaxRate = Number(taxRate ?? 8.25);
+      const baseAmount = Math.max(0, quantity * cost - discount2);
+      const lineTotal = item.lineTotal !== void 0 ? Number(item.lineTotal) : Math.round((baseAmount + baseAmount * (finalTaxRate / 100)) * 100) / 100;
       return {
         id: item.id || index + 1,
-        productId: Number(item.productId),
-        sku: sku || `SKU-${item.productId}`,
-        productName: productName || `Product ${item.productId}`,
+        productId: Number(productId),
+        sku: sku || `SKU-${productId}`,
+        productName: productName || `Product ${productId}`,
         quantity,
         unitCost: cost,
         discount: discount2,
-        taxRate: Number(item.taxRate) || 8.25,
+        taxRate: finalTaxRate,
         lineTotal,
         receivedQuantity: Number(item.receivedQuantity) || 0
       };
     })
   );
-  const subtotal = data.subtotal ?? resolvedItems.reduce((acc, it) => acc + it.lineTotal, 0);
+  const subtotal = data.subtotal ?? resolvedItems.reduce(
+    (acc, it) => acc + Math.max(0, it.quantity * it.unitCost - it.discount),
+    0
+  );
   const discount = Number(data.discount) || 0;
-  const tax = Number(data.tax) || 0;
+  const computedItemsTax = resolvedItems.reduce((acc, it) => {
+    const base = Math.max(0, it.quantity * it.unitCost - it.discount);
+    return acc + base * (it.taxRate / 100);
+  }, 0);
+  const tax = data.tax !== void 0 ? Number(data.tax) : Math.round(computedItemsTax * 100) / 100;
   const additionalCharges = Number(data.additionalCharges) || 0;
   const grandTotal = data.grandTotal ?? Math.max(0, subtotal - discount + tax + additionalCharges);
   const amountPaid = Number(data.amountPaid) || 0;
@@ -2346,6 +2506,7 @@ var removePurchase = async (req, res, next) => {
 var router8 = Router8();
 router8.get("/", getPurchases);
 router8.get("/:id", getPurchase);
+router8.post("/bulk", authenticate, addPurchase);
 router8.post("/", authenticate, addPurchase);
 router8.put("/:id", authenticate, editPurchase);
 router8.delete("/:id", authenticate, removePurchase);
@@ -2544,7 +2705,7 @@ var createInvoice = async (data) => {
     const wh = await prisma.warehouse.findUnique({
       where: { id: data.warehouseId }
     });
-    warehouseName = wh?.name || "Main Warehouse";
+    warehouseName = wh?.name || "No Warehouse";
   }
   const resolvedItems = await Promise.all(
     data.items.map(async (item, index) => {
@@ -2608,7 +2769,7 @@ var createInvoice = async (data) => {
       invoiceNumber,
       invoiceDate: data.invoiceDate ? new Date(data.invoiceDate) : /* @__PURE__ */ new Date(),
       dueDate: data.dueDate ? new Date(data.dueDate) : void 0,
-      salesChannel: data.salesChannel || data.salesChannelName || "Website",
+      salesChannel: data.salesChannel || data.salesChannelName || "Direct",
       externalOrderId: data.externalOrderId || null,
       buyerName: data.buyerName,
       buyerEmail: data.buyerEmail || null,
@@ -4195,8 +4356,8 @@ var getInventorySummary = async (filters, pagination) => {
       sku: product.sku,
       productName: product.name,
       category: product.category?.name || "Uncategorized",
-      warehouseId: defaultWarehouse?.id || 1,
-      warehouseName: defaultWarehouse?.name || "Central Distribution Center (CDC)",
+      warehouseId: defaultWarehouse?.id ?? 0,
+      warehouseName: defaultWarehouse?.name || "No Warehouse",
       onHand,
       reserved,
       available,
@@ -4299,10 +4460,10 @@ var adjustStock = async (data) => {
     error.statusCode = 404;
     throw error;
   }
-  const warehouse = await prisma.warehouse.findUnique({
-    where: { id: data.warehouseId || 1 }
-  });
-  const warehouseName = warehouse?.name || "Central Distribution Center (CDC)";
+  const warehouse = data.warehouseId ? await prisma.warehouse.findUnique({
+    where: { id: data.warehouseId }
+  }) : await prisma.warehouse.findFirst({ orderBy: { id: "asc" } });
+  const warehouseName = warehouse?.name || "No Warehouse";
   const previousBalance = product.stock;
   let newBalance = previousBalance;
   let quantityChange = 0;
@@ -4459,15 +4620,17 @@ var importExpenseHeadSchema = z14.object({
 });
 var importItemSchema = z14.object({
   id: z14.union([z14.number(), z14.string()]).optional(),
-  productId: z14.number().int().positive("Product ID required"),
+  productId: z14.number().int().positive("Product ID required").optional(),
   sku: z14.string().optional(),
   productName: z14.string().optional(),
   quantity: z14.number().min(1, "Quantity must be at least 1"),
-  purchaseUnitCost: z14.number().min(0, "Purchase unit cost cannot be negative"),
+  purchaseUnitCost: z14.number().min(0, "Purchase unit cost cannot be negative").optional(),
   purchaseTotalCost: z14.number().min(0).optional(),
   allocatedExpense: z14.number().min(0).default(0).optional(),
   totalLandedCost: z14.number().min(0).optional(),
   landedUnitCost: z14.number().min(0).optional()
+}).refine((item) => Boolean(item.productId || item.sku && item.sku.trim().length > 0), {
+  message: "Either productId or sku is required for each import item"
 });
 var createImportSchema = z14.object({
   importNumber: z14.string().optional(),
@@ -4644,26 +4807,39 @@ var getImportById = async (id) => {
 var createImportShipment = async (data) => {
   const importNumber = data.importNumber || await generateNextImportNumber();
   const preparedItems = await Promise.all(
-    data.items.map(async (item) => {
-      let sku = item.sku;
+    data.items.map(async (item, index) => {
+      let productId = item.productId ? Number(item.productId) : void 0;
+      let sku = item.sku?.trim().toUpperCase();
       let productName = item.productName;
       let purchaseUnitCost = item.purchaseUnitCost;
-      if (!sku || !productName || !purchaseUnitCost) {
-        const prod = await prisma.product.findUnique({
-          where: { id: item.productId }
-        });
-        if (prod) {
-          sku = sku || prod.sku;
-          productName = productName || prod.name;
-          purchaseUnitCost = purchaseUnitCost || prod.costPrice;
-        }
+      let prod = null;
+      if (productId) {
+        prod = await prisma.product.findUnique({ where: { id: productId } });
+      } else if (sku) {
+        prod = await prisma.product.findUnique({ where: { sku } });
       }
-      const totalCost = item.purchaseTotalCost ?? Number(item.quantity) * Number(purchaseUnitCost);
+      if (!prod && !productId) {
+        const error = new Error(
+          `Product with SKU '${sku}' does not exist in catalog.`
+        );
+        error.statusCode = 400;
+        throw error;
+      }
+      if (prod) {
+        productId = prod.id;
+        sku = sku || prod.sku;
+        productName = productName || prod.name;
+        purchaseUnitCost = purchaseUnitCost !== void 0 ? purchaseUnitCost : prod.costPrice;
+      }
+      const unitCostNum = Number(purchaseUnitCost) || 0;
+      const totalCost = item.purchaseTotalCost ?? Number(item.quantity) * unitCostNum;
       return {
         ...item,
-        sku: sku || `SKU-${item.productId}`,
-        productName: productName || `Product ${item.productId}`,
-        purchaseUnitCost: Number(purchaseUnitCost),
+        id: item.id || index + 1,
+        productId: Number(productId),
+        sku: sku || `SKU-${productId}`,
+        productName: productName || `Product ${productId}`,
+        purchaseUnitCost: unitCostNum,
         purchaseTotalCost: Number(totalCost)
       };
     })
@@ -4683,14 +4859,14 @@ var createImportShipment = async (data) => {
     const wh = await prisma.warehouse.findUnique({
       where: { id: data.warehouseId }
     });
-    warehouseName = wh?.name || "Central Distribution Center (CDC)";
+    warehouseName = wh?.name || "No Warehouse";
   }
   let supplierName = data.supplierName;
   if (!supplierName && data.supplierId) {
     const sup = await prisma.supplier.findUnique({
       where: { id: data.supplierId }
     });
-    supplierName = sup?.companyName || "Vendor";
+    supplierName = sup?.companyName || "No Supplier";
   }
   const shipment = await prisma.importShipment.create({
     data: {
@@ -4703,7 +4879,7 @@ var createImportShipment = async (data) => {
       shipmentReference: data.shipmentReference || null,
       importDate: data.importDate ? new Date(data.importDate) : /* @__PURE__ */ new Date(),
       warehouseId: data.warehouseId || 1,
-      warehouseName: warehouseName || "Central Distribution Center (CDC)",
+      warehouseName: warehouseName || "No Warehouse",
       status: data.status || "DRAFT",
       items: calculatedItems,
       expenseHeads: data.expenseHeads || [],
@@ -4918,6 +5094,7 @@ var removeImport = async (req, res, next) => {
 var router14 = Router14();
 router14.get("/", getImports);
 router14.get("/:id", getImport);
+router14.post("/bulk", authenticate, addImport);
 router14.post("/", authenticate, addImport);
 router14.put("/:id", authenticate, editImport);
 router14.delete("/:id", authenticate, removeImport);
@@ -5011,7 +5188,7 @@ var getDashboardInsights = async (filters) => {
   }).sort((a, b) => b.revenue - a.revenue).slice(0, 5);
   const channelData = {};
   for (const inv of invoices) {
-    const channel = inv.salesChannel || "Website";
+    const channel = inv.salesChannel || "Direct";
     if (!channelData[channel]) {
       channelData[channel] = { value: 0, orders: 0 };
     }
